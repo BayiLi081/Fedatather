@@ -33,6 +33,8 @@ $RECYCLE.BIN/
 .ssh/
 .agents/
 .codex/
+.claude/settings.local.json
+CLAUDE.local.md
 .env
 .env.*
 !.env.example

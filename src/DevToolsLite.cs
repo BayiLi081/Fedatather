@@ -758,7 +758,7 @@ namespace Fedatather
             }
         }
 
-        static string SafeName(string s, string fallback)
+        internal static string SafeName(string s, string fallback)
         {
             StringBuilder sb = new StringBuilder();
             char[] bad = Path.GetInvalidFileNameChars();

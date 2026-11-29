@@ -121,6 +121,20 @@ namespace Fedatather
             await Task.Delay(800);
             Capture(form, "phone-tabs.png");
 
+            // Black and white, for the whole window, with some text selected (selections stay high-contrast).
+            Call(form, "ApplyGrayscale", true);
+            await Task.Delay(900);
+            CoreWebView2 bwWeb = (CoreWebView2)Field(form, "web");
+            await bwWeb.ExecuteScriptAsync(@"(function () {
+  var r = document.createRange(); r.selectNodeContents(document.querySelector('.hero p'));
+  var s = getSelection(); s.removeAllRanges(); s.addRange(r);
+})()");
+            await Task.Delay(400);
+            Capture(form, "black-white.png");
+            await bwWeb.ExecuteScriptAsync("getSelection().removeAllRanges()");
+            Call(form, "ApplyGrayscale", false);
+            await Task.Delay(600);
+
             // Selecting text shows the Translate / Ask AI bar.
             CoreWebView2 web = (CoreWebView2)Field(form, "web");
             await web.ExecuteScriptAsync(@"(function () {
@@ -183,14 +197,14 @@ namespace Fedatather
             }
 
             // Full screen, then full-screen split screen.
-            Call(form, "ApplyMode", false);
+            Call(form, "ApplyMode", "full");
             await Task.Delay(800);
             Capture(form, "desktop.png");
             Call(form, "EnterSplit");
             await Task.Delay(1500);
             Capture(form, "split-full.png");
             Call(form, "ExitSplit");
-            Call(form, "ApplyMode", true);
+            Call(form, "ApplyMode", "phone");
             await Task.Delay(500);
 
             // DevTools Lite: the images list and the extracted table. No filenames, user folders or login pages.
@@ -236,7 +250,7 @@ namespace Fedatather
         {
             BrowserForm app = new BrowserForm(options);
             app.ShowInTaskbar = false;
-            // A saved app hands navigations after its first page to the default browser; never do that from here.
+            // A saved app hands navigations after its first page to the main browser; never do that from here.
             app.GetType().GetField("openExternalLink", Flags).SetValue(app, new Action<string>(delegate { }));
             app.Show();
             try

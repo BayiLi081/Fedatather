@@ -8,7 +8,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ROOT_FILES = {'.gitignore', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'build.ps1'}
+ROOT_FILES = {'.gitignore', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'build.ps1', 'release-notes.md',
+              'AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md'}
 FOLDERS = {'src', 'tests', 'tools', 'docs'}
 ASSETS = {'assets/fedatather.svg', 'assets/boss_public.jpg'}
 PATTERNS = {

@@ -29,6 +29,8 @@ namespace Fedatather
         List<SavedLogin> sent = new List<SavedLogin>(); // the logins in the page, by id (their index)
         public Action BossKey;
         public bool OpenInBackground;
+        public int GifIntervalMs = GifSession.DefaultIntervalMs; // of the window that opened Settings
+        public Action<int> GifIntervalChanged;
 
         public SettingsForm(Form owner, CoreWebView2Environment env, PasswordManager passwords, Theme theme, float scale,
             Action<string> openUrl)
@@ -190,6 +192,11 @@ namespace Fedatather
                 int c = string.CompareOrdinal(SiteGroup.Of(a.Url).ToLowerInvariant(), SiteGroup.Of(b.Url).ToLowerInvariant());
                 return c != 0 ? c : string.Compare(a.Username, b.Username, StringComparison.OrdinalIgnoreCase);
             });
+            List<WebAppPreset> apps;
+            string appsError = null;
+            try { apps = WebApps.ListPresets(); }
+            catch (IOException ex) { apps = new List<WebAppPreset>(); appsError = ex.Message; }
+            catch (UnauthorizedAccessException ex) { apps = new List<WebAppPreset>(); appsError = ex.Message; }
             StringBuilder sb = new StringBuilder();
             sb.Append("{\"type\":\"state\",\"mode\":").Append(Json.Quote(mode))
               .Append(",\"dark\":").Append(theme.Dark ? "true" : "false")
@@ -210,7 +217,20 @@ namespace Fedatather
                   .Append(",\"note\":").Append(Json.Quote(l.Note))
                   .Append(",\"icon\":").Append(File.Exists(passwords.IconFile(group)) ? "true" : "false").Append('}');
             }
-            sb.Append("]}");
+            sb.Append("],\"apps\":[");
+            for (int i = 0; i < apps.Count; i++)
+            {
+                WebAppPreset app = apps[i];
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"id\":").Append(Json.Quote(app.Id))
+                  .Append(",\"name\":").Append(Json.Quote(app.Name))
+                  .Append(",\"size\":").Append(Json.Quote(app.Size ?? "switchable"))
+                  .Append(",\"pin\":").Append(app.Pin ? "true" : "false")
+                  .Append(",\"dual\":").Append(!string.IsNullOrEmpty(app.Url2) ? "true" : "false")
+                  .Append('}');
+            }
+            sb.Append("],\"appsError\":").Append(Json.Quote(appsError))
+              .Append(",\"gifInterval\":").Append(Json.Quote(GifIntervalMs.ToString())).Append('}');
             Send(sb.ToString());
         }
 
@@ -270,6 +290,20 @@ namespace Fedatather
                         passwords.SitesChanged();
                     }
                     SendState();
+                    return;
+                case "gifInterval":
+                    GifIntervalMs = GifSession.ValidInterval(Json.Str(m, "ms"));
+                    if (GifIntervalChanged != null) GifIntervalChanged(GifIntervalMs);
+                    Result(true, "Saved. It applies to the next recording.");
+                    return;
+                case "saveApp":
+                    try
+                    {
+                        WebApps.UpdatePreset(Json.Str(m, "id"), Json.Str(m, "size"), Flag(m, "pin"));
+                        SendState();
+                        Result(true, "Web app changes saved. They apply the next time it opens.");
+                    }
+                    catch (Exception ex) { Result(false, "Could not save web app: " + ex.Message); }
                     return;
             }
 

@@ -16,12 +16,13 @@ using Microsoft.Web.WebView2.Core;
 namespace Fedatather
 {
     // What the command line asked for. Web-app shortcuts launch:
-    //   Fedatather.exe --app=<id> "--name=<name>" "--url=<url>" ["--url2=<url>"] [--size=phone|full] [--pin]
+    //   Fedatather.exe --app=<id> "--name=<name>" "--url=<url>" ["--url2=<url>"] [--size=phone|tablet|landscape|full] [--pin]
     // A dual app (--url2) shows both pages at once in the phone window, split top and bottom.
     sealed class LaunchOptions
     {
+        public static readonly string[] Sizes = { "phone", "tablet", "landscape", "full" };
         public string Url, Url2, AppId, AppName;
-        public string Size; // "phone" | "full" = fixed size; null = switchable
+        public string Size; // one of Sizes = fixed size; null = switchable
         public bool Pin;
 
         public bool IsApp { get { return AppId != null; } }
@@ -36,8 +37,7 @@ namespace Fedatather
                 else if (a.StartsWith("--url=")) o.Url = a.Substring(6);
                 else if (a.StartsWith("--url2=")) o.Url2 = a.Substring(7);
                 else if (a.StartsWith("--name=")) o.AppName = a.Substring(7);
-                else if (a == "--size=phone") o.Size = "phone";
-                else if (a == "--size=full") o.Size = "full";
+                else if (a.StartsWith("--size=") && Array.IndexOf(Sizes, a.Substring(7)) >= 0) o.Size = a.Substring(7);
                 else if (a == "--pin") o.Pin = true;
                 else if (!a.StartsWith("--") && o.Url == null) o.Url = a;
             }
@@ -57,6 +57,13 @@ namespace Fedatather
     {
         public string Id, Arguments;
         public List<string> Places = new List<string>();
+    }
+
+    sealed class WebAppPreset
+    {
+        public string Id, Name, Url, Url2, Size;
+        public bool Pin;
+        public List<string> Shortcuts = new List<string>();
     }
 
     static class WebApps
@@ -115,12 +122,7 @@ namespace Fedatather
                 catch { icon = null; }
             }
 
-            saved.Arguments = "--app=" + saved.Id +
-                " \"--name=" + spec.Name.Replace("\"", "") + "\"" +
-                " \"--url=" + spec.Url.Replace("\"", "%22") + "\"" +
-                (spec.Url2 != null ? " \"--url2=" + spec.Url2.Replace("\"", "%22") + "\"" : "") +
-                (spec.Size != null ? " --size=" + spec.Size : "") +
-                (spec.Pin ? " --pin" : "");
+            saved.Arguments = BuildArguments(saved.Id, spec.Name, spec.Url, spec.Url2, spec.Size, spec.Pin);
 
             string file = SafeFileName(spec.Name) + ".lnk";
             string description = spec.Name + (spec.Url2 != null ? " (Fedatather dual web app)" : " (Fedatather web app)");
@@ -137,6 +139,110 @@ namespace Fedatather
                 saved.Places.Add("Start menu");
             }
             return saved;
+        }
+
+        internal static string BuildArguments(string id, string name, string url, string url2, string size, bool pin)
+        {
+            return "--app=" + id +
+                " \"--name=" + (name ?? "").Replace("\"", "") + "\"" +
+                " \"--url=" + (url ?? "").Replace("\"", "%22") + "\"" +
+                (url2 != null ? " \"--url2=" + url2.Replace("\"", "%22") + "\"" : "") +
+                (size != null ? " --size=" + size : "") +
+                (pin ? " --pin" : "");
+        }
+
+        internal static LaunchOptions ParseArguments(string arguments)
+        {
+            IntPtr argv = IntPtr.Zero;
+            int count;
+            try
+            {
+                argv = CommandLineToArgvW(arguments ?? "", out count);
+                if (argv == IntPtr.Zero) return null;
+                string[] args = new string[count];
+                for (int i = 0; i < count; i++)
+                    args[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+                return LaunchOptions.Parse(args);
+            }
+            finally { if (argv != IntPtr.Zero) LocalFree(argv); }
+        }
+
+        public static List<WebAppPreset> ListPresets()
+        {
+            Dictionary<string, WebAppPreset> apps = new Dictionary<string, WebAppPreset>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] roots = {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.Programs)
+            };
+            foreach (string root in roots)
+            {
+                if (!Directory.Exists(root)) continue;
+                foreach (string path in Directory.GetFiles(root, "*.lnk", SearchOption.TopDirectoryOnly))
+                {
+                    if (!paths.Add(path)) continue;
+                    IShellLinkW link = (IShellLinkW)new CShellLink();
+                    try
+                    {
+                        ((IPersistFile)link).Load(path, 0);
+                        StringBuilder args = new StringBuilder(8192);
+                        link.GetArguments(args, args.Capacity);
+                        LaunchOptions options = ParseArguments(args.ToString());
+                        if (options == null || !options.IsApp) continue;
+                        WebAppPreset app;
+                        if (!apps.TryGetValue(options.AppId, out app))
+                        {
+                            app = new WebAppPreset {
+                                Id = options.AppId,
+                                Name = !string.IsNullOrEmpty(options.AppName) ? options.AppName : Path.GetFileNameWithoutExtension(path),
+                                Url = options.Url,
+                                Url2 = options.Url2,
+                                Size = options.Size,
+                                Pin = options.Pin
+                            };
+                            apps.Add(options.AppId, app);
+                        }
+                        app.Shortcuts.Add(path);
+                    }
+                    catch (COMException) { }
+                    catch (IOException) { }
+                    finally { Marshal.ReleaseComObject(link); }
+                }
+            }
+            List<WebAppPreset> result = new List<WebAppPreset>(apps.Values);
+            result.Sort(delegate(WebAppPreset a, WebAppPreset b)
+            {
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+            return result;
+        }
+
+        public static void UpdatePreset(string id, string size, bool pin)
+        {
+            WebAppPreset app = ListPresets().Find(delegate(WebAppPreset p)
+            {
+                return string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase);
+            });
+            if (app == null) throw new InvalidOperationException("This web app shortcut no longer exists.");
+            if (size == "switchable") size = null;
+            if (size != null && Array.IndexOf(LaunchOptions.Sizes, size) < 0)
+                throw new ArgumentException("Choose phone size, a tablet size, full screen, or switchable.");
+            if (!string.IsNullOrEmpty(app.Url2)) size = "phone";
+            foreach (string path in app.Shortcuts)
+            {
+                IShellLinkW link = (IShellLinkW)new CShellLink();
+                try
+                {
+                    ((IPersistFile)link).Load(path, 0);
+                    link.SetArguments(BuildArguments(app.Id, app.Name, app.Url, app.Url2, size, pin));
+                    ((IPersistFile)link).Save(path, true);
+                }
+                finally { Marshal.ReleaseComObject(link); }
+            }
+            AppSettings settings = AppSettings.Load(SettingsPath(app.Id));
+            if (size != null) settings.Set("mode", size);
+            settings.Set("pinned", pin ? "1" : "0");
+            settings.Save();
         }
 
         static string SafeFileName(string name)
@@ -346,6 +452,12 @@ namespace Fedatather
             [FieldOffset(0)] public ushort vt;
             [FieldOffset(8)] public IntPtr pointer;
         }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr memory);
     }
 
     sealed class SaveAppDialog : Form
@@ -364,8 +476,9 @@ namespace Fedatather
 
         public WebAppSpec Result;
 
-        static readonly string[] SizeLabels = { "Phone size (fixed)", "Full screen (fixed)", "Switchable (remembers last)" };
-        static readonly string[] SizeValues = { "phone", "full", null };
+        static readonly string[] SizeLabels = { "Phone size (fixed)", "Tablet size (fixed)", "Tablet landscape (fixed)",
+            "Full screen (fixed)", "Switchable (remembers last)" };
+        static readonly string[] SizeValues = { "phone", "tablet", "landscape", "full", null };
 
         // url2: the bottom page while the phone window is split top and bottom; offers saving both as one dual app.
         public SaveAppDialog(Theme theme, float scale, string name, string url, string url2, bool pinned, Task<Bitmap> iconTask)

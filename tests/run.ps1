@@ -11,7 +11,7 @@ $sources = @(Get-ChildItem (Join-Path $root 'src\*.cs') | Where-Object { $_.Name
 $sources += Join-Path $PSScriptRoot 'TabTests.cs'
 $exe = Join-Path $out 'TabTests.exe'
 $scripts = Get-ChildItem (Join-Path $root 'src\scripts') -File | ForEach-Object { "/resource:$($_.FullName),Fedatather.Script.$($_.Name)" }
-& $csc /nologo /target:exe /platform:x64 /langversion:5 "/out:$exe" "/reference:$core" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/resource:$(Join-Path $root 'assets\boss_public.jpg'),Fedatather.BossImage" $scripts $sources
+& $csc /nologo /target:exe /platform:x64 /langversion:5 "/out:$exe" "/reference:$core" /reference:System.dll /reference:System.IO.Compression.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/resource:$(Join-Path $root 'assets\boss_public.jpg'),Fedatather.BossImage" $scripts $sources
 if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
 & $exe
 if ($LASTEXITCODE -ne 0) { throw 'Tab tests failed.' }

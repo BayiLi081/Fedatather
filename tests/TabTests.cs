@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -40,6 +41,285 @@ namespace Fedatather
         {
             await (Task)Call(form, "OpenTabAsync", url, restore);
         }
+        static async Task MarkdownTests(BrowserForm form)
+        {
+            CoreWebView2 page = (CoreWebView2)Field(form, "web");
+            string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+            string imagePath = Path.Combine(DataDir, "markdown-picture.png");
+            File.WriteAllBytes(imagePath, Convert.FromBase64String(png));
+            string imageUrl = new Uri(imagePath).AbsoluteUri;
+            string html = "<h1>Export 中文</h1><p>Hello <strong>bold</strong> and <em>italic</em>. <a href='https://example.com/a'>Link</a></p>" +
+                "<ul><li>One</li><li>Two<ul><li>Nested</li></ul></li></ul><blockquote>Quoted</blockquote>" +
+                "<pre><code>  a &lt; b\n\n    code</code></pre><table><tr><th>Name</th><th>Value</th></tr><tr><td>A</td><td>B</td></tr></table>" +
+                "<p hidden>SECRET HIDDEN</p><input value='SECRET FORM'><img alt='Inline' src='data:image/png;base64," + png + "'>" +
+                "<img alt='Local' src='" + imageUrl + "'><img alt='Local duplicate' src='" + imageUrl + "'>" +
+                "<img alt='Missing' src='missing-markdown.png'>";
+            await page.ExecuteScriptAsync("var fixture=document.createElement('main');fixture.id='markdown-test';fixture.innerHTML=" +
+                Json.Quote(html) + ";document.body.appendChild(fixture);");
+            {
+                // Wait for image loading without blocking the WebView2 message loop.
+                for (int i = 0; i < 100; i++)
+                {
+                    if (await page.ExecuteScriptAsync("Array.from(document.querySelectorAll('#markdown-test img')).every(i=>i.complete)") == "true") break;
+                    await Task.Delay(50);
+                }
+                MarkdownExport text = await WebMarkdown.Capture(page, false);
+                Check(text.Text.Contains("# Export 中文") && text.Text.Contains("**bold**") && text.Text.Contains("*italic*") &&
+                    text.Text.Contains("[Link](<https://example.com/a>)") && text.Text.Contains("- One") && text.Text.Contains("> Quoted") &&
+                    text.Text.Contains("| Name | Value |"), "Web2md preserves headings, emphasis, links, lists, quotes and tables");
+                Check(text.Text.Contains("  a < b\n\n    code") && !text.Text.Contains("SECRET") && !text.Text.Contains("![") &&
+                    !text.Text.Contains("data:image") && text.Images.Count == 0, "Text-only Markdown preserves code whitespace and excludes pictures, hidden text and form values");
+                string md = Path.Combine(DataDir, "export.md");
+                WebMarkdown.Save(text, md, false);
+                Check(File.ReadAllText(md) == text.Text, "Text export writes a standalone UTF-8 Markdown file");
+                MarkdownExport pictures = await WebMarkdown.Capture(page, true);
+                Check(pictures.Images.Count == 2 && pictures.MissingImages == 1 && pictures.Text.Contains("image unavailable") &&
+                    !pictures.Text.Contains("FEDATATHER_IMAGE_"), "Picture export includes inline and cached images, deduplicates files and marks missing images");
+                string zipPath = Path.Combine(DataDir, "export.zip");
+                WebMarkdown.Save(pictures, zipPath, true);
+                using (FileStream file = File.OpenRead(zipPath))
+                using (ZipArchive zip = new ZipArchive(file, ZipArchiveMode.Read))
+                {
+                    string markdown;
+                    using (StreamReader reader = new StreamReader(zip.GetEntry("page.md").Open())) markdown = reader.ReadToEnd();
+                    bool matches = zip.Entries.Count == 3 && markdown == pictures.Text;
+                    foreach (KeyValuePair<string, byte[]> image in pictures.Images)
+                    {
+                        ZipArchiveEntry entry = zip.GetEntry(image.Key);
+                        matches &= entry != null && entry.Length == image.Value.Length && markdown.Contains("](" + image.Key + ")");
+                    }
+                    Check(matches, "ZIP contains Markdown and every referenced local picture");
+                }
+                IconButton mode = (IconButton)Field(form, "modeBtn"), exporter = (IconButton)Field(form, "markdownBtn");
+                Check(!exporter.Bounds.IntersectsWith(mode.Bounds) && mode.Right <= ((IconButton)Field(form, "minBtn")).Left,
+                    "Web2md fits in the toolbar and the phone/full-screen tool stays rightmost");
+            }
+            await page.ExecuteScriptAsync("document.getElementById('markdown-test').remove()");
+        }
+
+        static void GifTests()
+        {
+            string path = Path.Combine(DataDir, "recording.gif"), temp;
+            Color[] colors = { Color.Red, Color.Lime, Color.Blue };
+            using (GifRecording gif = new GifRecording(new Size(40, 30)))
+            {
+                temp = ((FileStream)Field(gif, "stream")).Name;
+                foreach (Color color in colors)
+                    using (Bitmap frame = new Bitmap(40, 30))
+                    {
+                        using (Graphics g = Graphics.FromImage(frame)) g.Clear(color);
+                        gif.AddFrame(frame);
+                    }
+                bool failed = false;
+                try { gif.Save(DataDir); } catch (IOException) { failed = true; }
+                Check(failed && gif.FrameCount == 3, "Failed GIF save retains captured frames for retry");
+                File.WriteAllText(path, "old file");
+                gif.Save(path);
+                using (Image image = Image.FromFile(path))
+                {
+                    var dimension = System.Drawing.Imaging.FrameDimension.Time;
+                    Check(image.Width == 40 && image.Height == 30 && image.GetFrameCount(dimension) == 3,
+                        "GIF decodes with the original dimensions and all three frames");
+                    byte[] delays = image.GetPropertyItem(0x5100).Value;
+                    bool correct = true;
+                    for (int i = 0; i < 3; i++)
+                    {
+                        image.SelectActiveFrame(dimension, i);
+                        using (Bitmap frame = new Bitmap(image))
+                            correct &= frame.GetPixel(20, 15).ToArgb() == colors[i].ToArgb();
+                        correct &= BitConverter.ToInt32(delays, i * 4) == GifSession.DefaultIntervalMs / 10;
+                    }
+                    Check(correct, "GIF preserves each frame's colors and real-time playback delays");
+                    Check(BitConverter.ToUInt16(image.GetPropertyItem(0x5101).Value, 0) == 0,
+                        "GIF repeats indefinitely");
+                }
+            }
+            Check(!File.Exists(temp), "Recording temporary file is removed after disposal");
+            using (GifRecording gif = new GifRecording(new Size(40, 30)))
+            {
+                bool rejected = false;
+                try { gif.Save(path); } catch (InvalidOperationException) { rejected = true; }
+                using (Image existing = Image.FromFile(path))
+                    Check(rejected && existing.Width == 40, "Empty recording cannot replace an existing GIF");
+                using (Bitmap frame = new Bitmap(20, 20))
+                {
+                    rejected = false;
+                    try { gif.AddFrame(frame); } catch (ArgumentException) { rejected = true; }
+                    Check(rejected, "GIF rejects frame size changes");
+                }
+            }
+        }
+
+        static void GifSegmentTests()
+        {
+            string stem = Path.Combine(DataDir, "segments");
+            using (GifSession session = new GifSession(new Size(8, 8)))
+            using (Bitmap frame = new Bitmap(8, 8))
+            {
+                using (Graphics g = Graphics.FromImage(frame)) g.Clear(Color.Red);
+                int perPart = session.FramesPerPart;
+                for (int i = 0; i < 2 * perPart + 1; i++) session.AddFrame(frame);
+                Check(session.PartCount == 3, "Two minutes and one frame make three one-minute parts");
+                session.Save(stem + ".gif");
+                for (int i = 1; i <= 3; i++)
+                    using (Image part = Image.FromFile(stem + "-" + i + ".gif"))
+                        Check(part.GetFrameCount(System.Drawing.Imaging.FrameDimension.Time) == (i < 3 ? perPart : 1),
+                            "Minute segment " + i + " has the correct frame count, including the final partial minute");
+                Check(!File.Exists(stem + "-4.gif") && !File.Exists(stem + ".gif"), "No extra or unnumbered GIF is saved");
+                byte[] original = File.ReadAllBytes(stem + "-1.gif");
+                bool rejected = false;
+                try { session.Save(stem + ".gif"); } catch (IOException) { rejected = true; }
+                Check(rejected && Convert.ToBase64String(original) == Convert.ToBase64String(File.ReadAllBytes(stem + "-1.gif")),
+                    "Numbered GIF save never silently overwrites an earlier recording");
+            }
+            string single = Path.Combine(DataDir, "short.gif");
+            using (GifSession session = new GifSession(new Size(8, 8)))
+            using (Bitmap frame = new Bitmap(8, 8))
+            {
+                for (int i = 0; i < session.FramesPerPart; i++) session.AddFrame(frame);
+                session.Save(single);
+                using (Image gif = Image.FromFile(single))
+                    Check(session.PartCount == 1 && gif.GetFrameCount(System.Drawing.Imaging.FrameDimension.Time) == session.FramesPerPart &&
+                        !File.Exists(Path.Combine(DataDir, "short-1.gif")), "A one-minute recording saves under the chosen name, unnumbered");
+            }
+            string slow = Path.Combine(DataDir, "slow.gif");
+            using (GifSession session = new GifSession(new Size(8, 8), 5000))
+            using (Bitmap frame = new Bitmap(8, 8))
+            {
+                session.AddFrame(frame);
+                session.Save(slow);
+                using (Image gif = Image.FromFile(slow))
+                    Check(session.FramesPerPart == 12 && BitConverter.ToInt32(gif.GetPropertyItem(0x5100).Value, 0) == 500,
+                        "A 5-second interval plays each frame for 5 seconds, 12 frames per minute");
+            }
+            Check(GifSession.ValidInterval("3000") == 2000 && GifSession.ValidInterval(null) == 2000 && GifSession.ValidInterval("1000") == 1000,
+                "Unknown GIF intervals fall back to 2 seconds");
+        }
+
+        static async Task DeviceModeTests(BrowserForm form)
+        {
+            Check(BrowserForm.FitDeviceSize(new Size(768, 1024), new Size(1000, 800)) == new Size(600, 800),
+                "Tablet shrinks proportionally to fit a short display");
+            Size workArea = System.Windows.Forms.Screen.FromControl(form).WorkingArea.Size;
+            Call(form, "ApplyMode", "phone");
+            Call(form, "ToggleMode");
+            Check((string)Field(form, "sizeMode") == "full", "Size button switches phone to full screen");
+            Call(form, "ToggleMode");
+            Check((string)Field(form, "sizeMode") == "phone", "Full screen switches back to phone");
+            Call(form, "ToggleTablet");
+            Check((string)Field(form, "sizeMode") == "tablet" && form.Size == BrowserForm.FitDeviceSize(new Size(845, 1024), workArea) &&
+                ((IconButton)Field(form, "tabletBtn")).Active, "Tablet button opens the portrait window, device width plus 10%");
+            Call(form, "ToggleTablet");
+            Check((string)Field(form, "sizeMode") == "landscape" && form.Size == BrowserForm.FitDeviceSize(new Size(1126, 768), workArea),
+                "Second tablet click turns it to landscape");
+            Check((int)Call(form, "get_PaneCount") == 3, "Tablet landscape splits into three columns");
+            Call(form, "ToggleTablet");
+            Check((string)Field(form, "sizeMode") == "tablet", "Third tablet click turns it back to portrait");
+            Check((int)Call(form, "get_PaneCount") == 2, "Tablet portrait splits into two rows");
+            Call(form, "ToggleMode");
+            Check((string)Field(form, "sizeMode") == "full" && !((IconButton)Field(form, "tabletBtn")).Active,
+                "Size button takes a tablet window to full screen");
+            Call(form, "ApplyMode", "phone");
+            float originalScale = (float)Field(form, "scale");
+            foreach (float dpi in new[] { 1f, 1.5f, 2f })
+            {
+                SetField(form, "scale", dpi);
+                Call(form, "LayoutBar");
+                Control bar = (Control)Field(form, "bar");
+                bool fits = true;
+                foreach (Control a in bar.Controls)
+                {
+                    if (!a.Visible) continue;
+                    fits &= bar.ClientRectangle.Contains(a.Bounds);
+                    foreach (Control b in bar.Controls)
+                        if (b != a && b.Visible) fits &= !a.Bounds.IntersectsWith(b.Bounds);
+                }
+                Check(fits, "Phone toolbar remains accessible at " + (dpi * 100) + "% scaling");
+            }
+            SetField(form, "scale", originalScale);
+            Call(form, "LayoutBar");
+            LaunchOptions tablet = LaunchOptions.Parse(new[] { "--app=tablet-test", "--size=tablet" });
+            Check(tablet.Size == "tablet" && LaunchOptions.Parse(new[] { "--size=landscape" }).Size == "landscape" &&
+                LaunchOptions.Parse(new[] { "--size=huge" }).Size == null, "Tablet saved-app launch modes are parsed");
+            using (BrowserForm fixedTablet = new BrowserForm(tablet))
+            {
+                Call(fixedTablet, "ToggleMode");
+                Check((string)Field(fixedTablet, "sizeMode") == "tablet", "Fixed tablet app cannot switch size");
+            }
+            Rectangle before = form.Bounds;
+            // Off screen on purpose: frames must come from the window itself, never from the desktop under it.
+            form.Location = new Point(-32000, -32000);
+            Call(form, "StartRecording");
+            GifSession recording = (GifSession)Field(form, "recording");
+            Call(form, "ToggleMode");
+            Check((string)Field(form, "sizeMode") == "phone" && !((Control)Field(form, "modeBtn")).Enabled,
+                "Recording keeps the window size fixed");
+            await (Task)Call(form, "CaptureRecordingFrame");
+            int frames = recording.FrameCount;
+            SetField(form, "bossMode", true);
+            await (Task)Call(form, "CaptureRecordingFrame");
+            Check(frames > 0 && recording.FrameCount == frames, "Boss mode pauses capture");
+            SetField(form, "bossMode", false);
+            string gifPath = Path.Combine(DataDir, "window.gif");
+            using (GifSession done = await (Task<GifSession>)Call(form, "FinishRecording"))
+            {
+                Check(done == recording && Field(form, "recording") == null &&
+                    !((Timer)Field(form, "recordingTimer")).Enabled, "Finishing stops capture and releases recording state");
+                done.Save(gifPath);
+            }
+            Color barColor = ((Theme)Field(form, "theme")).Bar;
+            using (Bitmap gif = new Bitmap(gifPath))
+            {
+                // Average a patch of the empty title area, left of the title text: GIF dithering makes single pixels unreliable.
+                int r = 0, g = 0, b = 0, n = 0;
+                for (int x = 2; x < 12; x++)
+                    for (int y = 6; y < 18; y++) { Color p = gif.GetPixel(x, y); r += p.R; g += p.G; b += p.B; n++; }
+                Check(Math.Abs(r / n - barColor.R) < 20 && Math.Abs(g / n - barColor.G) < 20 && Math.Abs(b / n - barColor.B) < 20,
+                    "GIF frame shows the window's own toolbar even when it is off screen");
+            }
+            ((Control)Field(form, "modeBtn")).Enabled = true;
+            form.Bounds = before;
+        }
+
+        static void BookmarkTests()
+        {
+            string path = Path.Combine(DataDir, "bookmarks.json");
+            for (int i = 0; i < 7; i++) Bookmarks.SavePage(path, "Work", "Research & 中文",
+                new FoldedPage { Title = "Page " + i, Url = Page(i) });
+            Bookmarks store = new Bookmarks(path);
+            Check(store.Folders.Count == 1 && store.Folders[0].Pages.Count == 7 && store.Folders[0].Pages[0].Url == Page(6),
+                "Bookmarks persist folders and newest-first ordering");
+            Bookmarks.SavePage(path, "Work", "research & 中文", new FoldedPage { Title = "Saved again", Url = Page(0) });
+            store = new Bookmarks(path);
+            Check(store.Folders.Count == 1 && store.Folders[0].Pages.Count == 7 && store.Folders[0].Pages[0].Title == "Saved again",
+                "Saving a duplicate promotes it without duplicating its folder or URL");
+            bool rejected = false;
+            try { Bookmarks.SavePage(path, "Custom", "Folder", new FoldedPage { Url = Page(1) }); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, "Bookmarks reject destinations outside the three fixed groups");
+            rejected = false;
+            try { Bookmarks.SavePage(path, "Life", "Folder", new FoldedPage { Url = "javascript:alert(1)" }); }
+            catch (ArgumentException) { rejected = true; }
+            Check(rejected, "Bookmarks reject executable URLs");
+            string corrupt = Path.Combine(DataDir, "bad-bookmarks.json");
+            File.WriteAllText(corrupt, "{}");
+            rejected = false;
+            try { Bookmarks.SavePage(corrupt, "Life", "Folder", new FoldedPage { Url = Page(1) }); }
+            catch (FormatException) { rejected = true; }
+            Check(rejected && File.ReadAllText(corrupt) == "{}", "Damaged bookmark data is never silently overwritten");
+            using (BrowserForm form = new BrowserForm(new LaunchOptions()))
+            using (ContextMenuStrip menu = (ContextMenuStrip)Call(form, "BuildBookmarksMenu"))
+            {
+                Check(menu.Items.Count == 4 && menu.Items[0].Text == "Save current to" && menu.Items[1].Text == "Work" &&
+                    menu.Items[2].Text == "Life" && menu.Items[3].Text == "Others", "Book menu has exactly the four requested items");
+                ToolStripMenuItem folder = (ToolStripMenuItem)((ToolStripMenuItem)menu.Items[1]).DropDownItems[0];
+                Check(folder.DropDownItems.Count == 6 && folder.DropDownItems[5].Text == "Others" &&
+                    ((ToolStripMenuItem)folder.DropDownItems[5]).DropDownItems.Count == 2,
+                    "Only five bookmarks appear directly; all remaining pages appear under Others");
+                Check(!menu.Items[0].Enabled, "Save current is disabled when there is no active page");
+            }
+        }
+
         static void StoreTests()
         {
             string path = Path.Combine(DataDir, "store.json");
@@ -216,8 +496,14 @@ namespace Fedatather
                 string text = Embedded.Text(name);
                 if (text.Length < 200 || text.Contains("\"\"\"")) scriptsOk = false;
             }
-            Check(scriptsOk && Embedded.Text("settings.html").StartsWith("<!doctype html>"),
+            Check(scriptsOk && Embedded.Text("settings.html").StartsWith("<!doctype html>") &&
+                    Embedded.Text("settings.html").Contains("saveApp"),
                 "Every built-in page script loads from the exe as UTF-8");
+            LaunchOptions preset = WebApps.ParseArguments(WebApps.BuildArguments(
+                "inbox", "Inbox work", "https://example.com/a b", null, "full", true));
+            Check(preset.AppId == "inbox" && preset.AppName == "Inbox work" &&
+                    preset.Url == "https://example.com/a b" && preset.Size == "full" && preset.Pin,
+                "Web app preset arguments round-trip quoted names, URLs, window mode and pinning");
 
             BrowserForm app = new BrowserForm(new LaunchOptions { AppId = "single-page-test", Url = Page(1), Size = "full" });
             app.ShowInTaskbar = false;
@@ -246,17 +532,17 @@ namespace Fedatather
                 await page.ExecuteScriptAsync("document.querySelector('a').click()");
                 await Wait(delegate { return external.Count == 1; });
                 Check(external[0] == "https://example.com/new-tab" && page.Source == Page(1),
-                    "Saved app target blank link opens default browser and leaves app unchanged");
+                    "Saved app target blank link opens main browser and leaves app unchanged");
                 await page.ExecuteScriptAsync("window.open('https://example.com/popup','_blank','width=400,height=300')");
                 await Wait(delegate { return external.Count == 2; });
                 Check(external[1] == "https://example.com/popup" && tabs.Count == 1,
-                    "Saved app sized popup opens default browser without an app tab");
+                    "Saved app sized popup opens main browser without an app tab");
                 await page.ExecuteScriptAsync("document.body.innerHTML='<a href=\"https://example.com/same-window\" style=\"position:fixed;left:0;top:0;width:200px;height:100px\">Link</a>'");
                 await page.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":20,\"y\":20,\"button\":\"left\",\"clickCount\":1}");
                 await page.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":20,\"y\":20,\"button\":\"left\",\"clickCount\":1}");
                 await Wait(delegate { return external.Count == 3; });
                 Check(external[2] == "https://example.com/same-window" && page.Source == Page(1),
-                    "Saved app ordinary link opens default browser without navigating app");
+                    "Saved app ordinary link opens main browser without navigating app");
                 Call(app, "OpenAppLink", "file:///C:/Windows/notepad.exe");
                 await Task.Delay(150);
                 Check(external.Count == 3 && ((FoldedTabs)Field(app, "folded")).Pages.Count == 0,
@@ -300,7 +586,10 @@ namespace Fedatather
             Directory.CreateDirectory(DataDir);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            GifTests();
+            GifSegmentTests();
             StoreTests();
+            BookmarkTests();
             TerminalParserTests();
             Check(SelectionActions.UrlFor("translate", " 你好 & bye ") ==
                 "https://translate.google.com/?sl=auto&tl=zh-CN&op=translate&text=%E4%BD%A0%E5%A5%BD%20%26%20bye"
@@ -330,6 +619,8 @@ namespace Fedatather
                     IList tabs = (IList)Field(form, "tabs");
                     FoldedTabs folded = (FoldedTabs)Field(form, "folded");
                     await Wait(delegate { return tabs.Count == 1 && (string)Field(tabs[0], "Title") == "Page 1"; });
+                    await DeviceModeTests(form);
+                    await MarkdownTests(form);
                     for (int i = 2; i <= 5; i++) await Open(form, Page(i), null);
                     await Wait(delegate { return (string)Field(tabs[4], "Title") == "Page 5"; });
                     Check(tabs.Count == 5 && folded.Pages.Count == 0, "Five pages stay live without folding");
@@ -450,20 +741,68 @@ namespace Fedatather
                     await Task.Delay(300);
                     Check(tabs.Count <= tabsBefore, "Unknown selection actions are ignored");
 
+                    // Black and white: the window's colours turn grey, open pages, pages loaded later and new tabs too.
+                    Theme colours = (Theme)Field(form, "theme");
+                    Color accent = colours.Accent;
+                    Call(form, "ApplyGrayscale", true);
+                    CoreWebView2 bwPage = (CoreWebView2)Field(form, "web");
+                    string filter = null;
+                    for (int i = 0; i < 50 && filter != "\"grayscale(1)\""; i++)
+                    {
+                        filter = await bwPage.ExecuteScriptAsync("getComputedStyle(document.documentElement).filter");
+                        await Task.Delay(100);
+                    }
+                    Check(colours.Grayscale && colours.Accent.R == colours.Accent.G && colours.Accent.G == colours.Accent.B &&
+                        filter == "\"grayscale(1)\"", "Black and white turns the window's colours and the open page grey");
+                    const string selectionColours = "(function () { var s = getComputedStyle(document.body, '::selection');" +
+                        " return s.backgroundColor + ' / ' + s.color; })()";
+                    string lightSelection = await bwPage.ExecuteScriptAsync(selectionColours);
+                    string grayscaleOn = (string)typeof(BrowserForm).GetField("GrayscaleOn",
+                        BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+                    await bwPage.ExecuteScriptAsync("document.body.style.background = 'rgb(20, 20, 24)'");
+                    await bwPage.ExecuteScriptAsync(grayscaleOn); // as on a page that is dark once loaded
+                    string darkSelection = await bwPage.ExecuteScriptAsync(selectionColours);
+                    Check(lightSelection == "\"rgb(0, 0, 0) / rgb(255, 255, 255)\"" &&
+                        darkSelection == "\"rgb(255, 255, 255) / rgb(0, 0, 0)\"",
+                        "In black and white, selected text stays visible: black on light pages, white on dark ones");
+                    bwPage.Navigate(Page(3));
+                    await Wait(delegate { return (string)Field(Field(form, "activeTab"), "Title") == "Page 3"; });
+                    filter = await bwPage.ExecuteScriptAsync("getComputedStyle(document.documentElement).filter");
+                    await Open(form, Page(4), null);
+                    CoreWebView2 bwNew = (CoreWebView2)Field(form, "web");
+                    await Wait(delegate { return (string)Field(Field(form, "activeTab"), "Title") == "Page 4"; });
+                    string newFilter = await bwNew.ExecuteScriptAsync("getComputedStyle(document.documentElement).filter");
+                    Check(filter == "\"grayscale(1)\"" && newFilter == "\"grayscale(1)\"",
+                        "Pages loaded later and new tabs open in black and white");
+                    Check((bool)Call(form, "HandleShortcut", Keys.Control | Keys.Shift | Keys.G, true),
+                        "Ctrl+Shift+G switches black and white");
+                    await Wait(delegate { return !colours.Grayscale; });
+                    filter = null;
+                    for (int i = 0; i < 50 && filter != "\"none\""; i++)
+                    {
+                        filter = await bwNew.ExecuteScriptAsync("getComputedStyle(document.documentElement).filter");
+                        await Task.Delay(100);
+                    }
+                    bwNew.Navigate(Page(5));
+                    await Wait(delegate { return (string)Field(Field(form, "activeTab"), "Title") == "Page 5"; });
+                    string afterFilter = await bwNew.ExecuteScriptAsync("getComputedStyle(document.documentElement).filter");
+                    Check(colours.Accent == accent && filter == "\"none\"" && afterFilter == "\"none\"",
+                        "Switching back restores the colours, now and on later pages");
+
                     IconButton splitButton = (IconButton)Field(form, "splitBtn");
                     object[] panes = (object[])Field(form, "panes");
                     EmptyPane[] empties = (EmptyPane[])Field(form, "emptyPanes");
-                    Call(form, "ApplyMode", true);
+                    Call(form, "ApplyMode", "phone");
                     if (tabs.Count < 2) await Open(form, Page(2), null);
-                    Check(splitButton.Visible && form.Height == Math.Min(900, System.Windows.Forms.Screen.FromControl(form).WorkingArea.Height),
-                        "Phone size is 900 pixels tall (screen permitting) and offers split screen");
+                    Check(splitButton.Visible && form.Size == BrowserForm.FitDeviceSize(new Size(429, 844), System.Windows.Forms.Screen.FromControl(form).WorkingArea.Size),
+                        "Phone size is 429 by 844 pixels (fitted to the screen) and offers split screen");
                     Call(form, "EnterSplit");
                     Check((bool)Field(form, "splitMode") && panes[0] != null && panes[1] != null && panes[2] == null &&
                         VisibleViews(tabs) == 2 && !empties[2].Visible, "Phone size splits into two panes");
                     Rectangle top = ViewOf(panes[0]).Bounds, bottom = ViewOf(panes[1]).Bounds;
                     Check(top.Bottom <= bottom.Top && top.Left == bottom.Left && top.Width == bottom.Width &&
                         Math.Abs(top.Height - bottom.Height) <= 2, "Phone split stacks two equal panes top and bottom");
-                    Call(form, "ApplyMode", false);
+                    Call(form, "ApplyMode", "full");
                     Check(!(bool)Field(form, "splitMode") && VisibleViews(tabs) == 1, "Switching to full screen leaves the phone split");
                     Check(splitButton.Visible, "Split screen button appears in full screen");
                     object current = Field(form, "activeTab");
@@ -531,7 +870,7 @@ namespace Fedatather
                     Check(VisibleViews(tabs) == 0, "Boss mode hides all three panes");
                     boss.PerformClick();
                     Check(VisibleViews(tabs) == 3, "Leaving boss mode brings all three panes back");
-                    Call(form, "ApplyMode", true);
+                    Call(form, "ApplyMode", "phone");
                     Check(!(bool)Field(form, "splitMode") && VisibleViews(tabs) == 1,
                         "Switching to phone size leaves split screen");
 

@@ -153,9 +153,12 @@ $sources = Get-ChildItem (Join-Path $src '*.cs') | ForEach-Object { $_.FullName 
 $scripts = Get-ChildItem (Join-Path $src 'scripts') -File | ForEach-Object { "/resource:$($_.FullName),Fedatather.Script.$($_.Name)" }
 & $csc /nologo /target:winexe /platform:x64 /optimize+ /langversion:5 `
     "/out:$exe" "/win32icon:$ico" "/win32manifest:$(Join-Path $src 'app.manifest')" `
-    "/reference:$coreDll" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+    "/reference:$coreDll" /reference:System.dll /reference:System.IO.Compression.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
     "/resource:$bossImage,Fedatather.BossImage" $scripts $sources
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed." }
 
 $kb = [Math]::Round(((Get-ChildItem $dist -File | Measure-Object Length -Sum).Sum) / 1KB)
 Write-Host "Built $dist ($kb KB total)"
+
+# --- Size budgets (docs\SCOPE.md) ------------------------------------------------------
+& (Join-Path $root 'tools\Check-Budget.ps1')

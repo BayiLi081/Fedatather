@@ -1432,6 +1432,7 @@ namespace Fedatather
                 Colors(c, out fg, out bg);
                 long pos = Pos(abs, x);
                 if (pos >= selStart && pos < selEnd) bg = selectionBack;
+                if (theme.Grayscale) { fg = Theme.Gray(fg); bg = Theme.Gray(bg); } // black and white
                 const int fontAttrs = VtScreen.Bold | VtScreen.Underline | VtScreen.Strike;
                 // Plain ASCII shares runs; anything else is drawn in its own cells so fallback fonts can't shift the grid.
                 bool ascii = width == 1 && (c.Ch == 0 || (c.Ch >= 0x20 && c.Ch < 0x7F));

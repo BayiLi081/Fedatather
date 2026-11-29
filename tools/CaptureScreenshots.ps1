@@ -10,7 +10,7 @@ $sources = @(Get-ChildItem (Join-Path $root 'src\*.cs') | Where-Object { $_.Name
 $sources += Join-Path $PSScriptRoot 'CaptureScreenshots.cs'
 $exe = Join-Path $out 'CaptureScreenshots.exe'
 $scripts = Get-ChildItem (Join-Path $root 'src\scripts') -File | ForEach-Object { "/resource:$($_.FullName),Fedatather.Script.$($_.Name)" }
-& $csc /nologo /target:exe /platform:x64 /langversion:5 "/out:$exe" "/reference:$core" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/resource:$(Join-Path $root 'assets\boss_public.jpg'),Fedatather.BossImage" $scripts $sources
+& $csc /nologo /target:exe /platform:x64 /langversion:5 "/out:$exe" "/reference:$core" /reference:System.dll /reference:System.IO.Compression.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/resource:$(Join-Path $root 'assets\boss_public.jpg'),Fedatather.BossImage" $scripts $sources
 if ($LASTEXITCODE -ne 0) { throw 'Screenshot tool compilation failed.' }
 & $exe $root
 if ($LASTEXITCODE -ne 0) { throw 'Screenshot capture failed.' }

@@ -14,9 +14,10 @@ namespace Fedatather
 {
     sealed class BrowserForm : Form
     {
-        // Phone window size in actual screen pixels, toolbar included (not scaled with DPI).
-        const int PhoneWindowWidth = 500;
-        const int PhoneWindowHeight = 900; // 750 + 20%
+        // Window sizes in actual screen pixels, toolbar included (not scaled with DPI).
+        // Device widths plus 10%, so pages are not cramped on a desktop screen.
+        static readonly Size PhoneSize = new Size(429, 844), TabletSize = new Size(845, 1024),
+            LandscapeSize = new Size(1126, 768);
         const int BarHeight = 36;        // navigation row
         const int TitleRowHeight = 30;   // extra top row in phone size: title + window buttons, free to drag
         const int TitleButtonHeight = 24;
@@ -27,7 +28,7 @@ namespace Fedatather
         const string SearchUrl = "https://www.google.com/search?q=";
 
         readonly LaunchOptions options;
-        Action<string> openExternalLink = delegate(string url) { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); };
+        Action<string> openExternalLink = OpenInMainBrowser;
         readonly bool fixedSize;      // web app saved with a fixed window size: no size switching
         readonly string windowName;
         readonly float scale;
@@ -36,7 +37,43 @@ namespace Fedatather
         readonly ToolTip tips = new ToolTip();
         readonly ToolBar bar;
         readonly AddressBox address;
-        readonly IconButton backBtn, fwdBtn, reloadBtn, devBtn, splitBtn, settingsBtn, modeBtn, pinBtn, minBtn, closeBtn, bossBtn;
+        readonly IconButton backBtn, fwdBtn, reloadBtn, devBtn, splitBtn, settingsBtn, modeBtn, tabletBtn, pinBtn, minBtn, closeBtn, bossBtn, bwBtn, bookmarksBtn, markdownBtn, recordBtn;
+        bool exportingMarkdown;
+        ContextMenuStrip bookmarksMenu;
+        bool grayscale;     // black and white: the whole window, pages included
+        Bitmap bossImage;   // the boss cover in colour; the cover shows a grey copy in black and white
+
+        // Black and white for pages: a grayscale filter on the page's root element, which also covers its frames.
+        // The page's own selection highlight (light blue) turns into a grey close to the page's background under the
+        // filter, so selected text would vanish: selections become black on light pages and white on dark ones.
+        // Checked again once the page has its body and has loaded, as its background is only known then.
+        static readonly string GrayscaleOn = @"(function () {
+  var d = document, id = '__fedatatherGrayscale';
+  window.__fedatatherGrayscaleOff = false;
+  function dark() {
+    var els = [d.body, d.documentElement];
+    for (var i = 0; i < els.length; i++) {
+      if (!els[i]) continue;
+      var m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/.exec(getComputedStyle(els[i]).backgroundColor);
+      if (m && (m[4] === undefined || +m[4] > 0.5)) return 0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3] < 128;
+    }
+    return false;
+  }
+  function apply() {
+    if (window.__fedatatherGrayscaleOff || !d.documentElement) return;
+    var s = d.getElementById(id);
+    if (!s) { s = d.createElement('style'); s.id = id; d.documentElement.appendChild(s); }
+    var back = dark() ? '#fff' : '#000', text = dark() ? '#000' : '#fff';
+    s.textContent = 'html { filter: grayscale(1) !important; }' +
+      ' ::selection { background: ' + back + ' !important; color: ' + text + ' !important; }';
+  }
+  if (d.documentElement) apply();
+  else new MutationObserver(function (m, o) { if (d.documentElement) { o.disconnect(); apply(); } }).observe(d, { childList: true });
+  d.addEventListener('DOMContentLoaded', apply);
+  addEventListener('load', apply);
+})();";
+        const string GrayscaleOff = "(function () { window.__fedatatherGrayscaleOff = true;" +
+            " var s = document.getElementById('__fedatatherGrayscale'); if (s) s.remove(); })();";
         SettingsForm settingsWindow;
         bool restoreSettings;
         readonly Panel host;
@@ -54,11 +91,13 @@ namespace Fedatather
         bool closing, bossMode, restoreDevTools, terminalOpen, restoreTerminalFocus;
         readonly PictureBox bossCover;
 
-        // Split screen: three panes side by side in full screen, two stacked top and bottom in phone size.
+        // Split screen: three panes side by side in full screen and tablet landscape, two stacked top and bottom
+        // in phone size and tablet portrait.
         // A pane shows a tab or is empty. activeTab is the tab in the current pane, so it is null while an empty
         // pane is current. A dual web app is a phone window that is always split.
         const int MaxPanes = 3;
-        int PaneCount { get { return phoneMode ? 2 : 3; } }
+        int PaneCount { get { return splitRows ? 2 : 3; } }
+        bool splitRows { get { return phoneMode || sizeMode == "tablet"; } }
         bool splitMode;
         readonly BrowserTab[] panes = new BrowserTab[MaxPanes];
         int currentPane;
@@ -74,6 +113,8 @@ namespace Fedatather
             public bool Loading, InitialNavigationComplete;
             public DevToolsLite Tools; // this page's DevTools Lite, shown while the page is the current one
             public CoreWebView2MemoryUsageTargetLevel MemoryLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
+            public bool Grayscale;                                       // black and white asked for (done or on its way)
+            public readonly List<string> GrayscaleScripts = new List<string>(); // re-applies it on every page load
         }
 
         CoreWebView2Environment env;
@@ -82,10 +123,20 @@ namespace Fedatather
         DevToolsLite devTools;         // the one on screen: the current page's
         bool toolsOn, toolsClosingQuietly;
         Rectangle toolsBounds;         // where DevTools Lite was last, so a pane's own one opens in the same place
-        bool phoneMode, pinned, loading, htmlFullscreen, shown, saveDialogOpen;
+        string sizeMode;
+        bool phoneMode { get { return sizeMode == "phone"; } }
+        bool tabletMode { get { return sizeMode == "tablet" || sizeMode == "landscape"; } } // both share one position
+        bool windowed { get { return sizeMode != "full"; } }
+        bool pinned, loading, htmlFullscreen, shown, saveDialogOpen;
         bool webHadFocus = true, selectAllOnMouseUp, dragArmed;
         Point dragStart;
-        Point? phoneLocation;
+        Point? phoneLocation, tabletLocation;
+        readonly System.Windows.Forms.Timer recordingTimer = new System.Windows.Forms.Timer();
+        int gifIntervalMs; // Settings › Recording; applies from the next recording
+        GifSession recording;
+        string recordingName; // page title and start time, for the save dialog
+        Task recordingWork = Task.FromResult(0);
+        bool stoppingRecording;
 
         public BrowserForm(LaunchOptions options)
         {
@@ -98,9 +149,13 @@ namespace Fedatather
             settings = AppSettings.Load(options.IsApp
                 ? WebApps.SettingsPath(options.AppId)
                 : Path.Combine(Program.DataDir, "settings.ini"));
-            phoneMode = fixedSize ? options.Size == "phone" : settings.Get("mode", "phone") != "full";
+            sizeMode = fixedSize ? options.Size : settings.Get("mode", "phone");
+            if (!tabletMode && sizeMode != "full") sizeMode = "phone";
+            gifIntervalMs = GifSession.ValidInterval(settings.Get("gifInterval", ""));
             pinned = options.Pin || settings.Get("pinned", "0") == "1";
+            grayscale = settings.Get("grayscale", "0") == "1";
             phoneLocation = settings.GetPoint("phone");
+            tabletLocation = settings.GetPoint("tablet");
             if (!string.IsNullOrEmpty(options.Url)) startUrl = options.Url;
             else startUrl = options.IsApp ? HomeUrl : settings.Get("url", HomeUrl);
             folded = new FoldedTabs((options.IsApp ? WebApps.SettingsPath(options.AppId)
@@ -143,7 +198,7 @@ namespace Fedatather
 
             bar = new ToolBar(theme);
             bar.Dock = DockStyle.Top;
-            bar.Height = BarHeightFor(phoneMode);
+            bar.Height = BarHeightFor(windowed);
             bar.Title = windowName;
             bar.MouseDown += OnBarMouseDown;
             bar.MouseMove += OnBarMouseMove;
@@ -155,15 +210,41 @@ namespace Fedatather
             reloadBtn = AddButton(Icons.Refresh, "Reload (F5)", delegate { ReloadOrStop(); });
             bossBtn = AddButton(Icons.Person, "Boss mode (Ctrl+Shift+B)", delegate { ToggleBossMode(); });
             devBtn = AddButton(Icons.DevTools, "DevTools Lite: save images & tables (F12)", delegate { ToggleDevTools(); });
+            markdownBtn = AddButton("", "Web to Markdown", async delegate { await ExportMarkdown(); });
+            markdownBtn.Glyph = Icons.DrawMarkdown;
+            bookmarksBtn = AddButton("", "Bookmarks", delegate { ShowBookmarks(); });
+            bookmarksBtn.Glyph = Icons.DrawBook;
+            recordBtn = AddButton("", RecordTip(), async delegate
+            {
+                if (recording != null) await StopRecording(); else StartRecording();
+            });
+            recordBtn.Glyph = delegate(Graphics g, Rectangle bounds, Color color)
+            {
+                int d = Math.Min(bounds.Width, bounds.Height) / 2;
+                Rectangle mark = new Rectangle((bounds.Width - d) / 2, (bounds.Height - d) / 2, d, d);
+                using (Brush brush = new SolidBrush(recordBtn.Active ? theme.Danger : color)) // red while recording
+                    if (recordBtn.Active) g.FillRectangle(brush, mark); else g.FillEllipse(brush, mark);
+            };
+            recordingTimer.Tick += async delegate { await CaptureRecordingFrame(); };
             settingsBtn = AddButton(Icons.Settings, "Settings (Ctrl+,)", delegate { ShowSettings(); });
             splitBtn = AddButton("", SplitTip(), delegate { ToggleSplit(); });
             splitBtn.Glyph = Icons.DrawSplit;
             modeBtn = AddButton(Icons.FullScreen, "", delegate { ToggleMode(); });
+            tabletBtn = AddButton("", "", delegate { ToggleTablet(); });
+            tabletBtn.Glyph = delegate(Graphics g, Rectangle bounds, Color color)
+            {
+                int l = Math.Min(bounds.Width, bounds.Height) * 11 / 20, s = l * 3 / 4; // 4:3, like the window
+                Size box = sizeMode == "landscape" ? new Size(l, s) : new Size(s, l);
+                using (Pen pen = new Pen(color, Math.Max(1f, l / 10f)))
+                    g.DrawRectangle(pen, (bounds.Width - box.Width) / 2, (bounds.Height - box.Height) / 2, box.Width, box.Height);
+            };
             pinBtn = AddButton(Icons.Pin, "", delegate { ApplyPin(!pinned); });
+            bwBtn = AddButton("", "Black and white (Ctrl+Shift+G)", delegate { ApplyGrayscale(!grayscale); });
+            bwBtn.Glyph = Icons.DrawContrast;
             minBtn = AddButton(Icons.Minimize, "Minimize", delegate { WindowState = FormWindowState.Minimized; });
             closeBtn = AddButton(Icons.Close, "Close window (Alt+F4)", delegate { Close(); });
             closeBtn.Danger = true;
-            modeBtn.Visible = !fixedSize;
+            modeBtn.Visible = tabletBtn.Visible = !fixedSize;
             backBtn.Enabled = fwdBtn.Enabled = false;
 
             address = new AddressBox(theme);
@@ -283,34 +364,46 @@ namespace Fedatather
 
         int BarHeightFor(bool phone) { return S(phone ? TitleRowHeight + BarHeight : BarHeight); }
 
-        // Full screen: one row.  Phone size: two rows —
-        //   [ page title ..... (drag anywhere) .....  boss  terminal  devtools  size  pin  settings | min  close ]
-        //   [ back  fwd  reload  [ address ........................... ] ]
+        // Wrap tools below navigation when physical phone width cannot fit DPI-scaled buttons.
         void LayoutBar()
         {
             if (closeBtn == null || address == null) return;
             int bw = S(ButtonWidth), bh = S(ButtonHeight), pad = S(4);
-            int titleRow = phoneMode ? S(TitleRowHeight) : 0;
+            bool wrap = windowed && bar.Width < S(13 * ButtonWidth + 48);
+            int titleRow = windowed ? S(TitleRowHeight) : 0;
             int navY = titleRow + (S(BarHeight) - 1 - bh) / 2;
-            int winH = phoneMode ? S(TitleButtonHeight) : bh;
-            int winY = phoneMode ? (titleRow - winH) / 2 : navY;
-
+            int winH = windowed ? S(TitleButtonHeight) : bh;
+            int winY = windowed ? (titleRow - winH) / 2 : navY;
+            splitBtn.Visible = !options.IsApp;
+            IconButton[] tools = { settingsBtn, pinBtn, bwBtn, splitBtn, devBtn, bookmarksBtn, markdownBtn, recordBtn };
+            int count = options.IsApp ? tools.Length - 1 : tools.Length;
+            int columns = Math.Max(1, (bar.Width - pad * 2) / bw);
+            bar.Height = BarHeightFor(windowed) + (wrap ? ((count + columns - 1) / columns) * (bh + pad) : 0);
             int r = bar.Width - pad;
             closeBtn.SetBounds(r -= bw, winY, bw, winH);
             minBtn.SetBounds(r -= bw, winY, bw, winH);
             r -= pad;
-            settingsBtn.SetBounds(r -= bw, winY, bw, winH);
-            pinBtn.SetBounds(r -= bw, winY, bw, winH);
-            if (!fixedSize) modeBtn.SetBounds(r -= bw, winY, bw, winH);
-            splitBtn.Visible = !options.IsApp;
-            if (splitBtn.Visible) splitBtn.SetBounds(r -= bw, winY, bw, winH);
-            devBtn.SetBounds(r -= bw, winY, bw, winH);
+            if (!fixedSize)
+            {
+                modeBtn.SetBounds(r -= bw, winY, bw, winH);
+                tabletBtn.SetBounds(r -= bw, winY, bw, winH);
+            }
+            int toolIndex = 0;
+            foreach (IconButton tool in tools)
+            {
+                if (tool == splitBtn && options.IsApp) continue;
+                if (wrap)
+                {
+                    tool.SetBounds(pad + (toolIndex % columns) * bw,
+                        BarHeightFor(true) + (toolIndex / columns) * (bh + pad), bw, bh);
+                    toolIndex++;
+                }
+                else tool.SetBounds(r -= bw, winY, bw, winH);
+            }
             if (!bossMode) bossBtn.SetBounds(r -= bw, winY, bw, winH);
-
             int x = pad;
             foreach (IconButton b in new[] { backBtn, fwdBtn, reloadBtn }) { b.SetBounds(x, navY, bw, bh); x += bw; }
-
-            if (phoneMode)
+            if (windowed)
             {
                 bar.TitleBounds = new Rectangle(S(12), 0, Math.Max(0, r - S(12) - pad), titleRow);
                 address.SetBounds(x + pad, navY, Math.Max(0, bar.Width - x - pad * 3), bh);
@@ -340,8 +433,9 @@ namespace Fedatather
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            ApplyMode(phoneMode);
+            ApplyMode(sizeMode);
             ApplyPin(pinned);
+            ApplyGrayscale(grayscale);
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             InitWebView();
         }
@@ -354,12 +448,22 @@ namespace Fedatather
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (recording != null || stoppingRecording)
+            {
+                e.Cancel = true;
+                if (!stoppingRecording) BeginInvoke(new Action(async delegate { await StopRecording(); Close(); }));
+                return;
+            }
             closing = true;
             Rectangle nb = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             if (phoneMode) phoneLocation = nb.Location;
-            if (!fixedSize) settings.Set("mode", phoneMode ? "phone" : "full");
+            if (tabletMode) tabletLocation = nb.Location;
+            if (!fixedSize) settings.Set("mode", sizeMode);
             settings.Set("pinned", pinned ? "1" : "0");
+            settings.Set("grayscale", grayscale ? "1" : "0");
+            settings.Set("gifInterval", gifIntervalMs.ToString());
             if (phoneLocation.HasValue) settings.Set("phone", phoneLocation.Value.X + "," + phoneLocation.Value.Y);
+            if (tabletLocation.HasValue) settings.Set("tablet", tabletLocation.Value.X + "," + tabletLocation.Value.Y);
             settings.Set("terminal", terminal.RestoreSize.Width + "," + terminal.RestoreSize.Height + "," +
                 terminal.Offset.X + "," + terminal.Offset.Y);
             // A web app always reopens at its own address; the browser reopens where you left off.
@@ -378,8 +482,10 @@ namespace Fedatather
             foreach (BrowserTab tab in tabs) tab.Controller.Close();
             tabs.Clear();
             controller = null; web = null;
+            recordingTimer.Dispose();
             tips.Dispose();
-            if (bossCover.Image != null) bossCover.Image.Dispose();
+            if (bossCover.Image != null && bossCover.Image != bossImage) bossCover.Image.Dispose();
+            if (bossImage != null) bossImage.Dispose();
             base.OnFormClosed(e);
         }
 
@@ -407,7 +513,7 @@ namespace Fedatather
         {
             BeginInvoke(new Action(delegate
             {
-                if (WindowState == FormWindowState.Normal) ApplyMode(phoneMode);
+                if (WindowState == FormWindowState.Normal) ApplyMode(sizeMode);
             }));
         }
 
@@ -415,7 +521,7 @@ namespace Fedatather
         {
             if (e.Button != MouseButtons.Left) return;
             if (e.Clicks >= 2) { dragArmed = false; ToggleMode(); return; }
-            dragArmed = phoneMode && !htmlFullscreen;
+            dragArmed = windowed && !htmlFullscreen;
             dragStart = e.Location;
         }
 
@@ -431,28 +537,40 @@ namespace Fedatather
 
         // ---------------------------------------------------------------- modes
 
+        bool CanResize { get { return !fixedSize && recording == null && !stoppingRecording; } } // a GIF has a fixed canvas
+
+        // Size button and F11: phone ↔ full screen (tablet goes to full screen). The tablet button picks tablet sizes.
         void ToggleMode()
         {
-            if (!fixedSize) ApplyMode(!phoneMode);
+            if (CanResize) ApplyMode(windowed ? "full" : "phone");
+        }
+
+        // First click: portrait tablet; further clicks turn it between portrait and landscape.
+        void ToggleTablet()
+        {
+            if (CanResize) ApplyMode(sizeMode == "tablet" ? "landscape" : "tablet");
         }
 
         // Only the window size changes; sites always get the normal desktop request.
-        void ApplyMode(bool phone)
+        void ApplyMode(string mode)
         {
-            if (phone != phoneMode) ExitSplit(); // the panes differ: two rows in phone size, three columns in full screen
+            if (mode != sizeMode) ExitSplit();
             if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
             if (phoneMode && shown) phoneLocation = Location; // remember where the phone window sat
-            phoneMode = phone;
-            bar.Height = BarHeightFor(phone);
+            if (tabletMode && shown) tabletLocation = Location;
+            sizeMode = mode;
+            bar.Height = BarHeightFor(windowed);
             LayoutBar();
 
             Screen screen = Screen.FromRectangle(Bounds);
-            if (phone)
+            if (windowed)
             {
                 Rectangle wa = screen.WorkingArea;
-                int w = PhoneWindowWidth, h = PhoneWindowHeight;
-                Point p = phoneLocation.HasValue
-                    ? phoneLocation.Value
+                Size fit = FitDeviceSize(phoneMode ? PhoneSize : sizeMode == "landscape" ? LandscapeSize : TabletSize, wa.Size);
+                int w = fit.Width, h = fit.Height;
+                Point? saved = phoneMode ? phoneLocation : tabletLocation;
+                Point p = saved.HasValue
+                    ? saved.Value
                     : new Point(wa.Right - w - S(24), wa.Top + (wa.Height - h) / 2);
                 Bounds = KeepOnScreen(new Rectangle(p, new Size(w, h)));
             }
@@ -461,13 +579,22 @@ namespace Fedatather
                 Bounds = htmlFullscreen ? screen.Bounds : screen.WorkingArea;
             }
 
-            Native.SetRoundCorners(Handle, phone);
-            modeBtn.Symbol = phone ? Icons.FullScreen : Icons.Phone;
-            SetTip(modeBtn, phone ? "Full screen (F11)" : "Phone size (F11)");
-            if (phone) splitBtn.Glyph = Icons.DrawSplitRows; else splitBtn.Glyph = Icons.DrawSplit;
+            Native.SetRoundCorners(Handle, windowed);
+            modeBtn.Symbol = windowed ? Icons.FullScreen : Icons.Phone;
+            SetTip(modeBtn, windowed ? "Full screen (F11)" : "Phone size (F11)");
+            tabletBtn.Active = tabletMode;
+            SetTip(tabletBtn, sizeMode == "tablet" ? "Tablet landscape" : sizeMode == "landscape" ? "Tablet portrait" : "Tablet size");
+            tabletBtn.Invalidate();
+            if (splitRows) splitBtn.Glyph = Icons.DrawSplitRows; else splitBtn.Glyph = Icons.DrawSplit;
             splitBtn.Invalidate();
             if (!splitMode) SetTip(splitBtn, SplitTip());
             LayoutViews();
+        }
+
+        internal static Size FitDeviceSize(Size device, Size available)
+        {
+            double ratio = Math.Min(1, Math.Min((double)available.Width / device.Width, (double)available.Height / device.Height));
+            return new Size(Math.Max(1, (int)(device.Width * ratio)), Math.Max(1, (int)(device.Height * ratio)));
         }
 
         static Rectangle KeepOnScreen(Rectangle r)
@@ -489,6 +616,53 @@ namespace Fedatather
             SetTip(pinBtn, on ? "Unpin from top (Ctrl+Shift+P)" : "Pin on top (Ctrl+Shift+P)");
         }
 
+        // Black and white for the whole window: the toolbar, tabs, panes and terminal (through the theme), every
+        // page (a CSS filter) and the boss cover.
+        void ApplyGrayscale(bool on)
+        {
+            grayscale = on;
+            theme.SetGrayscale(on);
+            bwBtn.Active = on;
+            SetTip(bwBtn, on ? "Back to colour (Ctrl+Shift+G)" : "Black and white (Ctrl+Shift+G)");
+            foreach (BrowserTab tab in tabs) SyncGrayscale(tab);
+            UpdateBossImage();
+            LayoutViews(); // the split-screen gaps take their colour from the theme
+            Invalidate(true);
+        }
+
+        // Applies black and white to the page now and to every page it loads later, or takes it off again. Safe to
+        // call again before an earlier call has finished: each script added is remembered and removed when it's off.
+        async void SyncGrayscale(BrowserTab tab)
+        {
+            bool on = grayscale;
+            if (tab.Grayscale == on) return;
+            tab.Grayscale = on;
+            try
+            {
+                await tab.Web.ExecuteScriptAsync(on ? GrayscaleOn : GrayscaleOff);
+                if (on)
+                {
+                    string id = await tab.Web.AddScriptToExecuteOnDocumentCreatedAsync(GrayscaleOn);
+                    if (tab.Grayscale) tab.GrayscaleScripts.Add(id);
+                    else tab.Web.RemoveScriptToExecuteOnDocumentCreated(id); // turned off meanwhile
+                }
+                else
+                {
+                    foreach (string id in tab.GrayscaleScripts) tab.Web.RemoveScriptToExecuteOnDocumentCreated(id);
+                    tab.GrayscaleScripts.Clear();
+                }
+            }
+            catch (Exception) { } // the tab closed meanwhile
+        }
+
+        void UpdateBossImage()
+        {
+            if (bossImage == null) return;
+            Image old = bossCover.Image;
+            bossCover.Image = grayscale ? Gfx.Grayscale(bossImage) : bossImage;
+            if (old != null && old != bossImage) old.Dispose();
+        }
+
         // A page asked for fullscreen (e.g. a video): hide the toolbar; in full mode also cover the taskbar.
         void SetHtmlFullscreen(bool on)
         {
@@ -496,7 +670,7 @@ namespace Fedatather
             bar.Visible = !on && !bossMode;
             tabBar.Visible = !on && !bossMode && !options.IsApp;
             UpdateTerminalVisibility();
-            if (!phoneMode)
+            if (!windowed)
             {
                 Screen screen = Screen.FromRectangle(Bounds);
                 Bounds = on ? screen.Bounds : screen.WorkingArea;
@@ -507,12 +681,13 @@ namespace Fedatather
         // The cover is a native control; hide WebView2 controllers explicitly because they own child HWNDs.
         void ToggleBossMode()
         {
-            if (!bossMode && bossCover.Image == null)
+            if (!bossMode && bossImage == null)
             {
                 try
                 {
                     using (Stream stream = typeof(BrowserForm).Assembly.GetManifestResourceStream("Fedatather.BossImage"))
-                    using (Image image = Image.FromStream(stream)) bossCover.Image = new Bitmap(image);
+                    using (Image image = Image.FromStream(stream)) bossImage = new Bitmap(image);
+                    UpdateBossImage();
                 }
                 catch (Exception ex)
                 {
@@ -533,6 +708,7 @@ namespace Fedatather
                 foreach (BrowserTab tab in tabs) tab.Controller.IsVisible = false;
                 host.Visible = bar.Visible = tabBar.Visible = false;
                 UpdateTerminalVisibility(); // the shell keeps running behind the cover
+                if (bookmarksMenu != null) bookmarksMenu.Close();
                 // Close tab/context menus so their titles cannot remain over the cover.
                 foreach (Control button in tabButtons.Controls)
                     if (button.ContextMenuStrip != null) button.ContextMenuStrip.Close();
@@ -712,6 +888,12 @@ namespace Fedatather
             settingsWindow = new SettingsForm(this, env, passwords, theme, scale,
                 delegate(string url) { BeginInvoke(new Action(async delegate { Activate(); await OpenTabAsync(url, null); })); });
             settingsWindow.BossKey = delegate { if (!bossMode) ToggleBossMode(); };
+            settingsWindow.GifIntervalMs = gifIntervalMs;
+            settingsWindow.GifIntervalChanged = delegate(int ms)
+            {
+                gifIntervalMs = ms;
+                if (recording == null) SetTip(recordBtn, RecordTip());
+            };
             settingsWindow.OpenInBackground = !activate;
             if (!bounds.IsEmpty) settingsWindow.Bounds = bounds;
             settingsWindow.FormClosed += delegate { settingsWindow = null; settingsBtn.Active = false; };
@@ -736,7 +918,7 @@ namespace Fedatather
 
         string SplitTip()
         {
-            return phoneMode ? "Split screen: two pages, top and bottom (Ctrl+\\)"
+            return splitRows ? "Split screen: two pages, top and bottom (Ctrl+\\)"
                              : "Split screen: three pages side by side (Ctrl+\\)";
         }
 
@@ -747,7 +929,7 @@ namespace Fedatather
             if (splitMode) ExitSplit(); else EnterSplit();
         }
 
-        // Three panes in full screen, two in phone size: the current page and the most recently opened other tabs,
+        // Three panes side by side or two stacked (see PaneCount): the current page and the most recently opened other tabs,
         // in tab-strip order. With fewer tabs open, the remaining panes stay empty until something is opened in them.
         // A dual web app is the only saved app that splits.
         void EnterSplit()
@@ -828,7 +1010,7 @@ namespace Fedatather
             bool show = !bossMode && WindowState != FormWindowState.Minimized;
             bool split = splitMode && !(htmlFullscreen && activeTab != null);
             int count = PaneCount;
-            bool rows = phoneMode; // phone size stacks the panes top and bottom; full screen puts them side by side
+            bool rows = splitRows;
             int gap = Math.Max(1, S(1)), headerH = S(28);
             int size = ((rows ? area.Height : area.Width) - gap * (count - 1)) / count;
             // Every pane's page sits inside a frame, so marking the current one never resizes a page.
@@ -1076,9 +1258,19 @@ namespace Fedatather
                 // Before the first navigation, so the selection bar is in every page from the start.
                 try { await c.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(SelectionActions.Script); }
                 catch (Exception) { } // the page still works without it
+                // In black and white, the first page is grey from the start too.
+                string grayscaleScript = null;
+                if (grayscale)
+                {
+                    try { grayscaleScript = await c.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(GrayscaleOn); }
+                    catch (Exception) { }
+                }
                 if (closing || IsDisposed) { c.Close(); return null; }
                 BrowserTab tab = new BrowserTab { Controller = c, Web = c.CoreWebView2, Url = url,
                     Title = restore == null ? "New tab" : restore.Title };
+                if (grayscaleScript != null) { tab.Grayscale = true; tab.GrayscaleScripts.Add(grayscaleScript); }
+                // Switched while the tab was being made: bring it in line.
+                if (tab.Grayscale != grayscale) BeginInvoke(new Action(delegate { if (tabs.Contains(tab)) SyncGrayscale(tab); }));
                 tabs.Add(tab);
                 c.IsVisible = false;
                 c.Bounds = host.ClientRectangle;
@@ -1272,6 +1464,242 @@ namespace Fedatather
             foreach (Control b in tabButtons.Controls) b.Width = width;
         }
 
+        async Task ExportMarkdown()
+        {
+            if (web == null || bossMode || exportingMarkdown) return;
+            exportingMarkdown = true;
+            markdownBtn.Enabled = false;
+            CoreWebView2 page = web;
+            try
+            {
+                DialogResult choice = MessageBox.Show(this,
+                    "Include pictures?\n\nYes: Markdown and pictures in a ZIP.\nNo: a text-only Markdown file.",
+                    "Web to Markdown", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                if (choice == DialogResult.Cancel || bossMode || IsDisposed) return;
+                bool pictures = choice == DialogResult.Yes;
+                using (SaveFileDialog dialog = new SaveFileDialog())
+                {
+                    dialog.Title = "Save webpage as " + (pictures ? "Markdown with pictures" : "Markdown");
+                    dialog.Filter = pictures ? "ZIP archive (*.zip)|*.zip" : "Markdown (*.md)|*.md";
+                    dialog.DefaultExt = pictures ? "zip" : "md";
+                    dialog.FileName = WebMarkdown.FileName(page.DocumentTitle);
+                    if (dialog.ShowDialog(this) != DialogResult.OK || bossMode || IsDisposed) return;
+                    SetTip(markdownBtn, "Converting webpage…");
+                    MarkdownExport export = await WebMarkdown.Capture(page, pictures);
+                    if (IsDisposed || bossMode) return;
+                    await Task.Run(delegate { WebMarkdown.Save(export, dialog.FileName, pictures); });
+                    if (!IsDisposed && !bossMode)
+                        MessageBox.Show(this, "Saved to:\n" + dialog.FileName +
+                            (export.MissingImages > 0 ? "\n\n" + export.MissingImages + " image(s) could not be included. They are marked in the Markdown." : ""),
+                            "Web to Markdown", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !bossMode) MessageBox.Show(this, "Could not export this page:\n\n" + ex.Message,
+                    "Web to Markdown", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                exportingMarkdown = false;
+                if (!IsDisposed) { markdownBtn.Enabled = true; SetTip(markdownBtn, "Web to Markdown"); }
+            }
+        }
+
+        string RecordTip() { return "Record window as GIF (one frame every " + gifIntervalMs / 1000 + " s)"; }
+
+        void StartRecording()
+        {
+            if (recording != null || stoppingRecording || bossMode || closing || !Visible) return;
+            try
+            {
+                recording = new GifSession(Size, gifIntervalMs);
+                recordingTimer.Interval = recording.IntervalMs;
+                recordingName = DevToolsLite.SafeName(web == null ? null : web.DocumentTitle, windowName) + " " +
+                    DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture) + ".gif";
+                recordingWork = Task.FromResult(0);
+                recordBtn.Active = true;
+                modeBtn.Enabled = tabletBtn.Enabled = false; // A GIF has a fixed canvas size.
+                SetTip(recordBtn, "Stop recording and save GIF");
+                recordBtn.Invalidate();
+                recordingTimer.Start();
+                BeginInvoke(new Action(async delegate { await CaptureRecordingFrame(); }));
+            }
+            catch (Exception ex) { MessageBox.Show(this, "Could not start recording:\n\n" + ex.Message, Brand); }
+        }
+
+        async Task CaptureRecordingFrame()
+        {
+            if (recording == null || stoppingRecording || !recordingWork.IsCompleted) return;
+            if (bossMode || !Visible || WindowState == FormWindowState.Minimized || Size != recording.Size) return;
+            try
+            {
+                Bitmap frame = new Bitmap(Width, Height);
+                try
+                {
+                    bool drawn;
+                    using (Graphics g = Graphics.FromImage(frame))
+                    {
+                        IntPtr hdc = g.GetHdc();
+                        try { drawn = Native.PrintWindow(Handle, hdc, Native.PW_RENDERFULLCONTENT); }
+                        finally { g.ReleaseHdc(hdc); }
+                    }
+                    if (!drawn) throw new InvalidOperationException("Windows could not draw the window.");
+                }
+                catch { frame.Dispose(); throw; }
+                GifSession target = recording;
+                recordingWork = Task.Run(delegate { using (frame) target.AddFrame(frame); });
+                await recordingWork;
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (!stoppingRecording)
+                {
+                    recordingTimer.Stop();
+                    MessageBox.Show(this, "Recording stopped:\n\n" + ex.Message + "\n\nYou can save the frames already captured.", Brand);
+                }
+            }
+            await StopRecording();
+        }
+
+        async Task<GifSession> FinishRecording()
+        {
+            recordingTimer.Stop();
+            try { await recordingWork; } catch (Exception) { } // Keep earlier complete frames after a capture failure.
+            GifSession result = recording;
+            recording = null;
+            recordBtn.Active = false;
+            recordBtn.Invalidate();
+            SetTip(recordBtn, RecordTip());
+            return result;
+        }
+
+        async Task StopRecording()
+        {
+            if (recording == null || stoppingRecording) return;
+            stoppingRecording = true;
+            recordBtn.Enabled = false;
+            try
+            {
+                using (GifSession captured = await FinishRecording())
+                {
+                    if (captured.FrameCount == 0) return;
+                    int parts = captured.PartCount;
+                    using (SaveFileDialog dialog = new SaveFileDialog {
+                        Title = parts == 1 ? "Save GIF (Cancel discards)"
+                            : "Save " + parts + " one-minute GIFs as name-1.gif, name-2.gif ... (Cancel discards)",
+                        Filter = "Animated GIF (*.gif)|*.gif", DefaultExt = "gif", FileName = recordingName,
+                        OverwritePrompt = parts == 1 }) // numbered parts never overwrite
+                    {
+                        while (dialog.ShowDialog(this) == DialogResult.OK)
+                        {
+                            try { await Task.Run(delegate { captured.Save(dialog.FileName); }); break; }
+                            catch (Exception ex) { MessageBox.Show(this, "Could not save GIFs. Choose another name or location, or Cancel to discard:\n\n" + ex.Message, Brand); }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                stoppingRecording = false;
+                recordBtn.Enabled = modeBtn.Enabled = tabletBtn.Enabled = true;
+            }
+        }
+
+        string BookmarksPath { get { return Path.Combine(Program.DataDir, "bookmarks.json"); } }
+
+        static ToolStripMenuItem BookmarkItem(string text)
+        {
+            return new ToolStripMenuItem(text.Replace("&", "&&"));
+        }
+
+        ContextMenuStrip BuildBookmarksMenu()
+        {
+            Bookmarks store = new Bookmarks(BookmarksPath);
+            ContextMenuStrip menu = new ContextMenuStrip { ShowImageMargin = false, ShowItemToolTips = true };
+            ToolStripMenuItem save = BookmarkItem("Save current to");
+            FoldedPage current = web == null ? null : new FoldedPage { Url = web.Source, Title = web.DocumentTitle };
+            save.Enabled = current != null && Bookmarks.AllowedUrl(current.Url);
+            menu.Items.Add(save);
+            foreach (string group in Bookmarks.Groups)
+            {
+                string category = group;
+                ToolStripMenuItem destinations = BookmarkItem(group), browse = BookmarkItem(group);
+                save.DropDownItems.Add(destinations);
+                menu.Items.Add(browse);
+                foreach (BookmarkFolder folder in store.Folders)
+                {
+                    if (folder.Group != group) continue;
+                    string name = folder.Name;
+                    ToolStripMenuItem target = BookmarkItem(name);
+                    target.Click += delegate { SaveBookmark(category, name, current); };
+                    destinations.DropDownItems.Add(target);
+                    ToolStripMenuItem contents = BookmarkItem(name);
+                    browse.DropDownItems.Add(contents);
+                    ToolStripMenuItem overflow = BookmarkItem("Others");
+                    for (int i = 0; i < folder.Pages.Count; i++)
+                    {
+                        FoldedPage page = folder.Pages[i];
+                        string title = string.IsNullOrWhiteSpace(page.Title) ? page.Url : page.Title;
+                        ToolStripMenuItem link = BookmarkItem(title.Length > 65 ? title.Substring(0, 62) + "…" : title);
+                        link.ToolTipText = title + "\n" + page.Url;
+                        link.Click += delegate { if (!bossMode) Navigate(page.Url); };
+                        if (i < Bookmarks.TopCount) contents.DropDownItems.Add(link); else overflow.DropDownItems.Add(link);
+                    }
+                    if (overflow.DropDownItems.Count > 0) contents.DropDownItems.Add(overflow); else overflow.Dispose();
+                }
+                ToolStripMenuItem create = BookmarkItem("New folder…");
+                create.Click += delegate { NewBookmarkFolder(category, current); };
+                destinations.DropDownItems.Add(create);
+                if (browse.DropDownItems.Count == 0) browse.DropDownItems.Add("No saved folders").Enabled = false;
+            }
+            return menu;
+        }
+
+        void ShowBookmarks()
+        {
+            if (bossMode) return;
+            try
+            {
+                if (bookmarksMenu != null) bookmarksMenu.Close();
+                ContextMenuStrip menu = BuildBookmarksMenu();
+                bookmarksMenu = menu;
+                menu.Closed += delegate
+                {
+                    if (bookmarksMenu == menu) bookmarksMenu = null;
+                    BeginInvoke(new Action(menu.Dispose));
+                };
+                menu.Show(bookmarksBtn, new Point(0, bookmarksBtn.Height));
+            }
+            catch (Exception ex) { MessageBox.Show(this, "Could not read bookmarks:\n\n" + ex.Message, "Bookmarks"); }
+        }
+
+        void SaveBookmark(string group, string name, FoldedPage page)
+        {
+            if (bossMode) return;
+            try { Bookmarks.SavePage(BookmarksPath, group, name, page); }
+            catch (Exception ex) { MessageBox.Show(this, "Could not save bookmark:\n\n" + ex.Message, "Bookmarks"); }
+        }
+
+        void NewBookmarkFolder(string group, FoldedPage page)
+        {
+            if (bossMode) return;
+            using (Form dialog = new Form { Text = "Save current to " + group, FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false,
+                ClientSize = new Size(S(320), S(125)), BackColor = theme.Bar, ForeColor = theme.Fore })
+            {
+                Label label = new Label { Text = "New folder name", AutoSize = true, Location = new Point(S(12), S(12)) };
+                TextBox name = new TextBox { MaxLength = 80, Location = new Point(S(12), S(36)), Width = S(296) };
+                Button save = new Button { Text = "Save", DialogResult = DialogResult.OK, Location = new Point(S(140), S(82)), Enabled = false };
+                Button cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(S(228), S(82)) };
+                name.TextChanged += delegate { save.Enabled = !string.IsNullOrWhiteSpace(name.Text); };
+                dialog.Controls.AddRange(new Control[] { label, name, save, cancel });
+                dialog.AcceptButton = save; dialog.CancelButton = cancel;
+                if (dialog.ShowDialog(this) == DialogResult.OK) SaveBookmark(group, name.Text.Trim(), page);
+            }
+        }
+
         void ShowFoldedTabs()
         {
             if (options.IsApp) return;
@@ -1380,10 +1808,53 @@ namespace Fedatather
                 try { openExternalLink(uri.AbsoluteUri); }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(this, "Could not open the default browser:\n\n" + ex.Message,
+                    MessageBox.Show(this, "Could not open the link in " + Brand + ":\n\n" + ex.Message,
                         windowName, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }));
+        }
+
+        // A saved web app's links open as a new tab in a running main Fedatather window, or in a new one.
+        static void OpenInMainBrowser(string url)
+        {
+            Process self = Process.GetCurrentProcess();
+            IntPtr text = System.Runtime.InteropServices.Marshal.StringToHGlobalUni(url);
+            try
+            {
+                Native.CopyData data = new Native.CopyData { Size = (url.Length + 1) * 2, Data = text };
+                foreach (Process p in Process.GetProcessesByName(self.ProcessName))
+                {
+                    IntPtr accepted;
+                    if (p.Id != self.Id && p.MainWindowHandle != IntPtr.Zero &&
+                        Native.SendMessageTimeout(p.MainWindowHandle, Native.WM_COPYDATA, IntPtr.Zero, ref data,
+                            2 /* SMTO_ABORTIFHUNG */, 2000, out accepted) != IntPtr.Zero && accepted == (IntPtr)1) return;
+                }
+            }
+            finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(text); }
+            Process.Start(Application.ExecutablePath, "\"" + url.Replace("\"", "%22") + "\"");
+        }
+
+        // The main browser takes links handed over by saved web apps (see OpenInMainBrowser).
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == Native.WM_COPYDATA && !options.IsApp && !closing)
+            {
+                Native.CopyData data = (Native.CopyData)m.GetLParam(typeof(Native.CopyData));
+                string url = System.Runtime.InteropServices.Marshal.PtrToStringUni(data.Data, data.Size / 2).TrimEnd('\0');
+                Uri uri;
+                if (Uri.TryCreate(url, UriKind.Absolute, out uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                {
+                    m.Result = (IntPtr)1;
+                    BeginInvoke(new Action(async delegate
+                    {
+                        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                        Activate();
+                        await OpenTabAsync(uri.AbsoluteUri, null);
+                    }));
+                }
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         void OnAcceleratorKeyPressed(object sender, CoreWebView2AcceleratorKeyPressedEventArgs e)
@@ -1415,7 +1886,7 @@ namespace Fedatather
             }
             // While the terminal has focus the shell gets every key except these window-level shortcuts, as in VS Code.
             if (!fromWeb && terminal.View.Focused && key != Keys.F11 && key != Keys.F12 &&
-                key != (Keys.Control | Keys.Shift | Keys.P) &&
+                key != (Keys.Control | Keys.Shift | Keys.P) && key != (Keys.Control | Keys.Shift | Keys.G) &&
                 key != (Keys.Control | Keys.Tab) && key != (Keys.Control | Keys.Shift | Keys.Tab))
                 return false;
             switch (key)
@@ -1428,6 +1899,9 @@ namespace Fedatather
                     return true;
                 case Keys.Control | Keys.Shift | Keys.P:
                     ApplyPin(!pinned);
+                    return true;
+                case Keys.Control | Keys.Shift | Keys.G:
+                    BeginInvoke(new Action(delegate { ApplyGrayscale(!grayscale); }));
                     return true;
                 case Keys.Control | Keys.Oemcomma:
                     BeginInvoke(new Action(ShowSettings));

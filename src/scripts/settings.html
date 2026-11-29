@@ -106,12 +106,16 @@ textarea.edit-input { height:84px; padding:10px 12px; resize:vertical; }
 <nav aria-label='Settings'><h1>Settings</h1>
   <button class='item' aria-current='page' data-section='passwords' data-icon='key'>Passwords</button>
   <button class='item' data-section='privacy' data-icon='shield'>Privacy</button>
+  <button class='item' data-section='apps' data-icon='app'>Web apps</button>
+  <button class='item' data-section='recording' data-icon='record'>Recording</button>
 </nav>
 <div id='main'></div>
 <div id='toast' role='status'></div>
 <script>
 'use strict';
 const ICONS = {
+  app:'<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/></svg>',
+  record:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.5"/></svg>',
   shield:'<svg viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.5 3.2 8.3 7.5 9.5 4.3-1.2 7.5-5 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>',
   key:'<svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3m-3.5 3.5 2.5 2.5m-5-1 2 2"/></svg>',
   search:'<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>',
@@ -129,7 +133,7 @@ const ICONS = {
 };
 const DOTS = '•'.repeat(12);
 const COLORS = ['#0f6cbd','#b4009e','#038387','#8764b8','#ca5010','#498205','#c50f1f','#00727a','#5c2e91','#986f0b'];
-let S = { mode:'loading', logins:[], attemptsLeft:10, maxAttempts:10 };
+let S = { mode:'loading', logins:[], apps:[], appsError:'', attemptsLeft:10, maxAttempts:10 };
 const view = { section:'passwords', group:null, q:'', adding:false, editing:-1 };
 const clearChoice = { cookies:true, history:true, cache:false, autofill:false, hours:0 };
 let sites = null, siteQuery = '', fillSites = null; // Privacy: the sites with cookies (null until they arrive)
@@ -224,11 +228,57 @@ function render(keepScroll) {
   const top = main.scrollTop;
   main.textContent = '';
   if (view.section === 'privacy') main.append(privacyView());
+  else if (view.section === 'apps') main.append(appsView());
+  else if (view.section === 'recording') main.append(recordingView());
   else if (S.mode === 'loading') return;
   else if (S.mode !== 'open') main.append(lockedView());
   else if (view.group) main.append(groupView());
   else main.append(listView());
   if (keepScroll) main.scrollTop = top;
+}
+
+function appsView() {
+  const box = h('div', { class:'content' });
+  if (S.appsError) box.append(h('div', { class:'card notice' }, icon('app'),
+    h('h3', { text:'Could not load saved web apps' }), h('p', { class:'warn', text:S.appsError })));
+  else if (!S.apps.length) box.append(h('div', { class:'card notice' }, icon('app'),
+    h('h3', { text:'No saved web apps' }), h('p', { text:'Save a site from the app button at the right end of the address bar.' })));
+  else for (const app of S.apps) {
+    const sizes = [[ 'phone', 'Phone size (fixed)' ], [ 'tablet', 'Tablet size (fixed)' ], [ 'landscape', 'Tablet landscape (fixed)' ],
+      [ 'full', 'Full screen (fixed)' ], [ 'switchable', 'Switchable (remembers last)' ]];
+    const size = h('select', { class:'edit-input', disabled:app.dual, onchange: () => save.disabled = false },
+      sizes.map(([v, text]) => h('option', { value:v, text, selected:app.size === v })));
+    const pin = h('input', { type:'checkbox', checked:app.pin, onchange: () => save.disabled = false });
+    const save = h('button', { class:'btn primary save', disabled:true, text:'Save' });
+    save.onclick = () => {
+      save.disabled = true;
+      send({ cmd:'saveApp', id:app.id, size:size.value, pin:pin.checked });
+    };
+    box.append(h('div', { class:'card account' },
+      h('div', { class:'account-head' }, h('div', { class:'title', text:app.name })),
+      h('div', { class:'fields' },
+        h('label', { class:'field' }, h('div', { class:'label', text:'Window mode' }), size),
+        h('label', { class:'field' }, h('div', { class:'label', text:'Always on top' }),
+          h('div', { class:'check' }, pin, h('span', { class:'name', text:'Start pinned' })))),
+      app.dual ? h('p', { class:'hint', text:'Dual apps always use the phone-size split layout.' }) : null,
+      h('div', { class:'actions' }, save)));
+  }
+  return h('div', null,
+    h('header', null, h('h2', null, h('span', { text:'Web apps' }))),
+    box);
+}
+
+// Settings > Recording: one choice, saved as soon as it changes.
+function recordingView() {
+  const choices = [['1000', 'Every 1 second'], ['2000', 'Every 2 seconds (default)'], ['5000', 'Every 5 seconds']];
+  const every = h('select', { class:'edit-input', id:'gif-interval', onchange: e => send({ cmd:'gifInterval', ms:e.target.value }) },
+    choices.map(([v, t]) => h('option', { value:v, text:t, selected:S.gifInterval === v })));
+  return h('div', null,
+    h('header', null, h('h2', null, h('span', { text:'Recording' }))),
+    h('div', { class:'content' }, h('div', { class:'card account' },
+      h('div', { class:'account-head' }, h('div', { class:'title', text:'GIF recording' })),
+      h('label', { class:'field', for:'gif-interval' }, h('div', { class:'label', text:'Capture a frame' })), every,
+      h('p', { class:'hint', text:'Longer intervals make smaller GIFs. Playback runs in real time; each GIF holds one minute.' }))));
 }
 
 // Settings > Privacy: clear cookies (site sign-ins), history, cache and autofill, as Edge's Clear browsing data.

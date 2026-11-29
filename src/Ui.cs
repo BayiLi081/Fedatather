@@ -33,6 +33,35 @@ namespace Fedatather
 
         static Font font;
 
+        // Markdown: an M and a down arrow, drawn at the same size as the other toolbar icons.
+        public static void DrawMarkdown(Graphics g, Rectangle bounds, Color color)
+        {
+            int x, y, w, h; float stroke;
+            Frame(g, bounds, out x, out y, out w, out h, out stroke);
+            using (Pen pen = new Pen(color, stroke))
+            {
+                g.DrawLines(pen, new[] { new PointF(x, y + h), new PointF(x, y),
+                    new PointF(x + w * .24f, y + h * .5f), new PointF(x + w * .48f, y), new PointF(x + w * .48f, y + h) });
+                float ax = x + w * .8f;
+                g.DrawLine(pen, ax, y, ax, y + h);
+                g.DrawLines(pen, new[] { new PointF(x + w * .6f, y + h * .65f),
+                    new PointF(ax, y + h), new PointF(x + w, y + h * .65f) });
+            }
+        }
+
+        public static void DrawBook(Graphics g, Rectangle bounds, Color color)
+        {
+            int x, y, w, h; float stroke;
+            Frame(g, bounds, out x, out y, out w, out h, out stroke);
+            using (Pen pen = new Pen(color, stroke))
+            {
+                g.DrawRectangle(pen, x, y, w, h);
+                g.DrawLine(pen, x + w / 2, y, x + w / 2, y + h);
+                g.DrawLine(pen, x + 2, y + h - 3, x + w / 2 - 2, y + h - 3);
+                g.DrawLine(pen, x + w / 2 + 2, y + h - 3, x + w - 2, y + h - 3);
+            }
+        }
+
         // Split screen: a window outline divided into three columns.
         public static void DrawSplit(Graphics g, Rectangle bounds, Color color)
         {
@@ -48,6 +77,21 @@ namespace Fedatather
             using (SolidBrush brush = new SolidBrush(color))
                 for (int i = 1; i <= 2; i++)
                     g.FillRectangle(brush, x + (float)Math.Round(w * i / 3f - stroke / 2), y, stroke, h);
+        }
+
+        // Black and white: a circle, its right half filled.
+        public static void DrawContrast(Graphics g, Rectangle bounds, Color color)
+        {
+            int x, y, w, h;
+            float stroke;
+            Frame(g, bounds, out x, out y, out w, out h, out stroke);
+            float d = Math.Min(w, h) - stroke, cx = x + w / 2f, cy = y + h / 2f;
+            RectangleF circle = new RectangleF(cx - d / 2, cy - d / 2, d, d);
+            SmoothingMode smoothing = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen pen = new Pen(color, stroke)) g.DrawEllipse(pen, circle);
+            using (SolidBrush brush = new SolidBrush(color)) g.FillPie(brush, circle.X, circle.Y, circle.Width, circle.Height, -90, 180);
+            g.SmoothingMode = smoothing;
         }
 
         // Split screen in phone size: a window outline divided into two rows.
@@ -100,6 +144,33 @@ namespace Fedatather
         public bool Dark;
         public Color Bar, TabBar, TabHover, TabActive, Border, Fore, Muted, ForeDisabled, Hover, Press, Field, FieldBorder, Accent, AccentFore, Danger, Page;
         public Color Target; // split screen: marks the current pane, the one DevTools Lite reads
+
+        // Black and white: every colour above turns into its grey (same brightness). Controls read the theme when
+        // they paint, so a repaint shows it. The current-pane marker becomes the text colour, so it still stands out.
+        public bool Grayscale { get; private set; }
+        Theme colors; // the colours to go back to
+
+        public void SetGrayscale(bool on)
+        {
+            if (on == Grayscale) return;
+            if (on) colors = (Theme)MemberwiseClone();
+            foreach (System.Reflection.FieldInfo f in typeof(Theme).GetFields())
+                if (f.FieldType == typeof(Color))
+                {
+                    Color c = (Color)f.GetValue(colors);
+                    f.SetValue(this, on ? Gray(c) : c);
+                }
+            if (on) Target = Fore;
+            Grayscale = on;
+        }
+
+        public static Color Gray(Color c)
+        {
+            int y = (int)Math.Round(c.R * 0.299 + c.G * 0.587 + c.B * 0.114);
+            return Color.FromArgb(c.A, y, y, y);
+        }
+
+        public static int Gray(int argb) { return Gray(Color.FromArgb(argb)).ToArgb(); }
 
         public static Theme FromSystem()
         {
@@ -429,6 +500,29 @@ namespace Fedatather
 
     static class Gfx
     {
+        // A black-and-white copy of an image (same brightness weights as Theme.Gray).
+        public static Bitmap Grayscale(Image source)
+        {
+            Bitmap result = new Bitmap(source.Width, source.Height);
+            float r = 0.299f, gr = 0.587f, b = 0.114f;
+            System.Drawing.Imaging.ColorMatrix matrix = new System.Drawing.Imaging.ColorMatrix(new float[][]
+            {
+                new float[] { r, r, r, 0, 0 },
+                new float[] { gr, gr, gr, 0, 0 },
+                new float[] { b, b, b, 0, 0 },
+                new float[] { 0, 0, 0, 1, 0 },
+                new float[] { 0, 0, 0, 0, 1 }
+            });
+            using (Graphics g = Graphics.FromImage(result))
+            using (System.Drawing.Imaging.ImageAttributes attributes = new System.Drawing.Imaging.ImageAttributes())
+            {
+                attributes.SetColorMatrix(matrix);
+                g.DrawImage(source, new Rectangle(0, 0, source.Width, source.Height),
+                    0, 0, source.Width, source.Height, GraphicsUnit.Pixel, attributes);
+            }
+            return result;
+        }
+
         public static GraphicsPath RoundRect(RectangleF r, float radius)
         {
             float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
@@ -764,7 +858,21 @@ namespace Fedatather
             catch { }
         }
 
+        // Draws the window itself (WebView2 included), not the screen area under it: overlapping windows
+        // and the DPI virtualization of a system-aware app on a scaled monitor don't affect the result.
+        [DllImport("user32.dll")]
+        public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, int flags);
+        public const int PW_RENDERFULLCONTENT = 2;
+
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+
+        // A saved web app hands a clicked link to the main browser window in another process.
+        public const int WM_COPYDATA = 0x4A;
+        public struct CopyData { public IntPtr Id; public int Size; public IntPtr Data; }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, ref CopyData lParam,
+            int flags, int timeoutMs, out IntPtr result);
     }
 }
